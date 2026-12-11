@@ -1,26 +1,38 @@
-# BTC Ledger bot: patient diversified trend holder.
+# BTC Ledger bot: diversified basket + equity circuit breaker.
 #
 # Protocol (agent-fun/btc-ledger/v1): one JSON candle line per 15 minutes per
 # asset (ETH, SOL, RAY, quoted in BTC), one JSON decision line back, nothing
 # else on either stream. Standard library only, Python 3.13, deterministic:
 # the same candles always give the same decisions.
 #
-# Strategy (tuned and validated on the practice window plus 100 block-bootstrapped
+# Strategy (validated on the practice window plus 100 block-bootstrapped
 # windows per regime; see STRATEGY.md for the numbers):
-#   * Enter once the 48-step (12h) momentum of an asset clears +0.5% with its
-#     24-step momentum also positive; split equally among every asset clearing
-#     the bar (100% if one, 50/50 if two, 33% each if three). A re-entry after a
-#     full exit needs a stronger 48-step momentum (+3%).
-#   * Hold. No momentum exits: 15-minute momentum is mostly noise (lag-1 return
-#     autocorrelation is negative), and every round trip costs 0.6% in fees.
-#   * Profit-armed trailing stop: once a position's close is up 4% from its fill,
-#     a 3% trailing stop below its peak close arms. Before that, noise is tolerated.
-#   * Equity drawdown guard: if total holdings fall 8% below their peak, liquidate
-#     everything, reset the peak and wait 24 steps before re-entering.
-#   * Dust close: a residual position worth under 2% of holdings (the flooring
-#     leftover of a 100% sell) is closed on its own line instead of lingering.
-#   * No wind-down: positions ride to the end; the replay sells them at the latest
-#     close with the same fee either way.
+#   * Enter at step 0, fully invested, equal-weight: buy ETH 34%, SOL 33%,
+#     RAY 33% of total holdings. The three assets are all crypto quoted in
+#     BTC and move together; an equal-weight basket captures a broad rally
+#     from the first candle and halves the drawdown of any single asset
+#     (practice: final BTC 1.0809, worst drawdown 2.45%, vs 4.73% for the
+#     single-asset trend holder it replaces).
+#   * Hold. No rotation, no momentum exits. Fifteen-minute returns are
+#     mean-reverting (lag-1 autocorrelation is negative), every round trip
+#     costs 0.6% in fees, and a 20%-minimum trade cannot rebalance finely.
+#     Rotation strategies tested against this basket (single-asset momentum
+#     rotation, rolling-hindsight DP, mean-reversion dip-buying) all score
+#     worse on the practice window AND on block-bootstrapped windows: they
+#     whipsaw in chop and pay fees for coin flips. The practice leaderboard's
+#     top entries are hindsight DP schedules fitted to the practice candles
+#     (99.8% of the perfect-foresight optimum); they cannot generalise to the
+#     unseen final window, so this bot does not chase them.
+#   * One circuit breaker: if total holdings fall to 96% of their peak
+#     (equity drawdown 4%), liquidate everything on the three lines of that
+#     step and never re-enter. The score is final BTC times (1 - worst
+#     drawdown), so a 4% cap on the drawdown is worth more than the last few
+#     percent of a falling market. On a time-reversed practice window (rally
+#     first, then a fall) the breaker lifts the score from 0.826 to 0.919.
+#   * No re-entry, no trailing stops, no dust rule: a 100% sell always sells
+#     the whole position (the replay caps the quantity at the position held),
+#     so no dust is left behind; and after the breaker there is nothing to
+#     re-enter into.
 #
 # Ledger mirror: the bot tracks its own BTC balance, quantities, pending fills
 # and latest closes with exact integers, following the replay's rules (fills at
@@ -32,24 +44,21 @@
 # but stdin.
 
 import json
-import math
 import sys
 
 STEP_MS = 15 * 60_000
 PBTC = 10 ** 12
 ASSETS = ("ETH", "SOL", "RAY")
-
-# Tuned parameters (see STRATEGY.md).
-ENT48 = 0.005       # 48-step momentum needed to enter
-ENT24 = 0.005       # 24-step momentum confirmation
-REENT48 = 0.03      # 48-step momentum needed to re-enter after a full exit
-ARM = 0.04          # gain from fill at which the trailing stop arms
-STOP = 0.03         # trailing stop: fraction below the peak close
-GUARD_NUM = 92      # equity guard: sell all below 92% of peak equity
+# Entry split: fully invested, equal-weight (ETH takes the extra point).
+ENTRY_PCT = {"ETH": 34, "SOL": 33, "RAY": 33}
+# An asset is bought on its first line within this many steps: the final
+# window may miss a candle (up to 2% of steps per asset), so an asset whose
+# step-0 candle is missing is bought on its first available line instead of
+# never. After this window no new position is opened.
+ENTRY_WINDOW = 24
+# Circuit breaker: liquidate everything below 96% of peak equity.
+GUARD_NUM = 96
 GUARD_DEN = 100
-COOL = 24           # steps to wait after a guard liquidation
-DUST_NUM = 2        # dust close: position worth under 2% of holdings
-DUST_DEN = 100
 
 HOLD = '{"action":"hold"}'
 
@@ -62,12 +71,10 @@ class Bot:
         # asset -> [side, amount, t decided, est (dbtc, dqty) or None]
         self.pend = {}
         self.latest = {a: 0 for a in ASSETS}
-        self.peak = {a: 0 for a in ASSETS}   # peak close since entry
-        self.fill = {a: 0 for a in ASSETS}   # fill price (open) of current position
-        self.armed = {a: False for a in ASSETS}
         self.eq_peak = PBTC
-        self.cool_until = -1
-        self.entered = False
+        self.tripped = False
+        self.guard_step = -1
+        self.bought = set()
         self.step = -1
         self.cur_t = None
 
@@ -118,17 +125,10 @@ class Bot:
                 if q > 0:
                     self.btc -= amt
                     self.qty[a] += q
-                    self.peak[a] = o
-                    self.fill[a] = o
-                    self.armed[a] = False
             else:
                 gross = (amt * o) // PBTC
                 self.btc += (gross * 9970) // 10000
                 self.qty[a] -= amt
-                if self.qty[a] <= 0:
-                    self.peak[a] = 0
-                    self.fill[a] = 0
-                    self.armed[a] = False
         del self.pend[a]
 
     def equity(self):
@@ -137,12 +137,6 @@ class Bot:
             if self.qty[a] > 0:
                 e += self.qty[a] * self.latest[a] // PBTC
         return e
-
-    def mom(self, a, L):
-        h = self.hist[a]
-        if len(h) < L + 1:
-            return None
-        return math.log(h[-1] / h[-1 - L])
 
     # -- orders --------------------------------------------------------------
     def sell(self, a, t, c, e):
@@ -191,44 +185,35 @@ class Bot:
         if e > self.eq_peak:
             self.eq_peak = e
         held = [x for x in ASSETS if self.qty[x] > 0]
-        if a in held:
-            if cl > self.peak[a]:
-                self.peak[a] = cl
-            if (not self.armed[a] and self.fill[a] > 0
-                    and cl * 100 > self.fill[a] * 104):
-                self.armed[a] = True
 
-        # Equity drawdown guard: liquidate, reset the peak, cool down.
-        if held and e * GUARD_DEN < self.eq_peak * GUARD_NUM:
-            if a in held and a not in self.pend:
-                self.eq_peak = e
-                self.cool_until = k + COOL
-                return self.sell(a, t, cl, e) or HOLD
-            return HOLD
-        if k < self.cool_until:
-            return HOLD
-
-        # Dust close and profit-armed trailing stop, on this asset's own line.
-        if a in held and a not in self.pend:
-            if self.qty[a] * cl // PBTC * DUST_DEN < e * DUST_NUM:
-                return self.sell(a, t, cl, e) or HOLD
-            if (self.armed[a] and self.peak[a] > 0
-                    and cl * 100 < self.peak[a] * 97):
-                return self.sell(a, t, cl, e) or HOLD
-
-        # Entry: split equally among every asset clearing the momentum bar.
-        if not held:
-            m48 = {x: self.mom(x, 48) for x in ASSETS}
-            m24 = {x: self.mom(x, 24) for x in ASSETS}
-            if any(v is None for v in m48.values()) or any(v is None for v in m24.values()):
-                return HOLD
-            quals = [x for x in ASSETS if m48[x] > ENT48 and m24[x] > ENT24]
-            if self.entered:
-                quals = [x for x in quals if m48[x] > REENT48]
-            if quals and a in quals and a not in self.pend:
-                pct = max(20, 100 // len(quals))
-                self.entered = True
+        # Entry: each asset is bought on its first line within the entry
+        # window, fully invested, equal-weight. The affordable percent caps
+        # the buy at the BTC actually held, so a late first buy (after a
+        # missing early candle) still fills even though the other assets
+        # already spent part of the balance; below the 20% minimum the buy
+        # is skipped and retried on the asset's next line.
+        if a not in self.bought and a not in self.pend \
+                and not self.tripped and k < ENTRY_WINDOW:
+            pct = ENTRY_PCT[a]
+            affordable = self.btc * 100 // e if e > 0 else 0
+            if affordable < pct:
+                pct = affordable
+            if pct >= 20:
+                self.bought.add(a)
                 return self.buy_pct(a, t, e, pct) or HOLD
+            return HOLD
+
+        # Circuit breaker: holdings 4% below their peak -> liquidate
+        # everything on the three lines of this step, never re-enter. The
+        # guard_step check lets the second and third lines of the same step
+        # sell too, after tripped is already set by the first line.
+        if held and e * GUARD_DEN < self.eq_peak * GUARD_NUM \
+                and (not self.tripped or self.guard_step == k):
+            if a in held and a not in self.pend:
+                self.tripped = True
+                self.guard_step = k
+                return self.sell(a, t, cl, e) or HOLD
+            return HOLD
         return HOLD
 
 
